@@ -23,7 +23,7 @@
           <p class="text-xs text-gray-400">Mainnet Address & Transaction Inspector</p>
         </div>
       </div>
-      <span class="text-xs px-2.5 py-1 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">● Mainnet Live</span>
+      <span id="networkBadge" class="text-xs px-2.5 py-1 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">● Mainnet Live</span>
     </div>
   </header>
 
@@ -72,11 +72,42 @@
   </main>
 
   <footer class="border-t border-gray-800 py-5 text-center text-xs text-gray-500">
-    Powered by Mempool.space Public API • Real-Time Bitcoin Blockchain Data
+    Auto-Failover Engine (Mempool.space + Blockstream.info) • Real-Time Bitcoin Data
   </footer>
 
   <script>
-    const API_BASE = "https://mempool.space/api";
+    const API_ENDPOINTS = [
+      { name: "Mempool.space", url: "https://mempool.space/api" },
+      { name: "Blockstream.info", url: "https://blockstream.info/api" }
+    ];
+
+    // Fetch with 8s timeout and automatic fallback across providers
+    async function fetchWithFallback(path) {
+      let lastError = null;
+      for (const provider of API_ENDPOINTS) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 8000);
+        try {
+          const res = await fetch(`${provider.url}${path}`, { signal: controller.signal });
+          clearTimeout(timer);
+          if (!res.ok) {
+            if (res.status === 404 || res.status === 400) {
+              throw new Error("NOT_FOUND");
+            }
+            throw new Error(`${provider.name} returned HTTP ${res.status}`);
+          }
+          document.getElementById("networkBadge").textContent = `● Connected (${provider.name})`;
+          return await res.json();
+        } catch (err) {
+          clearTimeout(timer);
+          if (err.message === "NOT_FOUND") {
+            throw err;
+          }
+          lastError = err;
+        }
+      }
+      throw new Error("Unable to reach Bitcoin APIs (network timeout or ISP block). Try toggling VPN/DNS.");
+    }
 
     function quickFill(val) {
       document.getElementById("searchInput").value = val;
@@ -137,14 +168,10 @@
     async function fetchTransaction(txid) {
       showStatus("Loading transaction details...");
       try {
-        const [txRes, tipRes] = await Promise.all([
-          fetch(`${API_BASE}/tx/${txid}`),
-          fetch(`${API_BASE}/blocks/tip/height`)
+        const [tx, tipHeight] = await Promise.all([
+          fetchWithFallback(`/tx/${txid}`),
+          fetchWithFallback(`/blocks/tip/height`).catch(() => null)
         ]);
-
-        if (!txRes.ok) throw new Error("Transaction not found. Please verify the TXID and try again.");
-        const tx = await txRes.json();
-        const tipHeight = tipRes.ok ? await tipRes.json() : null;
 
         const confirmed = tx.status && tx.status.confirmed;
         const confirmations = confirmed && tipHeight ? (tipHeight - tx.status.block_height + 1) : 0;
@@ -152,7 +179,6 @@
         let totalOut = 0;
         tx.vout.forEach(o => totalOut += (o.value || 0));
 
-        // Inputs HTML
         const inputsHtml = tx.vin.map(inp => {
           if (inp.is_coinbase) {
             return `<div class="p-3 rounded-lg bg-[#0b0f19] border border-gray-800 text-xs text-emerald-400">
@@ -167,7 +193,6 @@
           </div>`;
         }).join("");
 
-        // Outputs HTML
         const outputsHtml = tx.vout.map(outp => {
           const addr = outp.scriptpubkey_address || "OP_RETURN / Non-standard";
           const val = formatBTC(outp.value || 0);
@@ -193,7 +218,6 @@
               </span>
             </div>
 
-            <!-- Stats Grid -->
             <div class="grid grid-cols-2 sm:grid-cols-4 gap-4 my-5">
               <div class="p-3 rounded-xl bg-[#0b0f19] border border-gray-800">
                 <p class="text-xs text-gray-400">Total Output</p>
@@ -213,7 +237,6 @@
               </div>
             </div>
 
-            <!-- Inputs & Outputs -->
             <div class="grid md:grid-cols-2 gap-6 mt-6">
               <div>
                 <h3 class="text-sm font-semibold text-gray-300 mb-3">Inputs / Sender (${tx.vin.length})</h3>
@@ -227,7 +250,11 @@
           </div>
         `;
       } catch (err) {
-        showStatus(err.message, true);
+        if (err.message === "NOT_FOUND") {
+          showStatus("Transaction not found on Bitcoin Mainnet. Verify the TXID and try again.", true);
+        } else {
+          showStatus(err.message, true);
+        }
       }
     }
 
@@ -235,14 +262,10 @@
     async function fetchAddress(address) {
       showStatus("Loading address balance and transaction history...");
       try {
-        const [addrRes, txsRes] = await Promise.all([
-          fetch(`${API_BASE}/address/${address}`),
-          fetch(`${API_BASE}/address/${address}/txs`)
+        const [info, txs] = await Promise.all([
+          fetchWithFallback(`/address/${address}`),
+          fetchWithFallback(`/address/${address}/txs`).catch(() => [])
         ]);
-
-        if (!addrRes.ok) throw new Error("Invalid Bitcoin Address or data unavailable.");
-        const info = await addrRes.json();
-        const txs = txsRes.ok ? await txsRes.json() : [];
 
         const chain = info.chain_stats;
         const mempool = info.mempool_stats;
@@ -295,7 +318,6 @@
               <p class="mono text-xs sm:text-sm text-white break-all mt-0.5">${info.address}</p>
             </div>
 
-            <!-- Address Summary Cards -->
             <div class="grid grid-cols-2 sm:grid-cols-4 gap-4 my-5">
               <div class="p-3.5 rounded-xl bg-[#0b0f19] border border-gray-800">
                 <p class="text-xs text-gray-400">Final Balance</p>
@@ -315,7 +337,6 @@
               </div>
             </div>
 
-            <!-- Transaction List -->
             <div class="mt-6">
               <h3 class="text-sm font-semibold text-gray-300 mb-3">Latest Transactions (Click TXID to inspect)</h3>
               <div class="space-y-3">${txsHtml}</div>
@@ -323,7 +344,11 @@
           </div>
         `;
       } catch (err) {
-        showStatus(err.message, true);
+        if (err.message === "NOT_FOUND") {
+          showStatus("Invalid Bitcoin Address or not found on Mainnet.", true);
+        } else {
+          showStatus(err.message, true);
+        }
       }
     }
   </script>
