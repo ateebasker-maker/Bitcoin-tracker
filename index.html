@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>BTC Explorer — Address & Transaction Lookup</title>
+  <title>BTC Pulse Explorer — Address & Transaction Lookup</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <style>
     body { background-color: #0b0f19; color: #e2e8f0; font-family: 'Inter', system-ui, sans-serif; }
@@ -120,11 +120,10 @@
       out.innerHTML = "";
 
       if (!query) {
-        showStatus("कृपया कोई Bitcoin Address या Transaction Hash (TXID) डालें।", true);
+        showStatus("Please enter a valid Bitcoin Address or Transaction Hash (TXID).", true);
         return;
       }
 
-      // 64 hex chars = TXID, otherwise Bitcoin Address
       const isTxid = /^[a-fA-F0-9]{64}$/.test(query);
 
       if (isTxid) {
@@ -136,14 +135,14 @@
 
     // 1. FETCH TRANSACTION DETAILS
     async function fetchTransaction(txid) {
-      showStatus("Transaction details लोड हो रही हैं...");
+      showStatus("Loading transaction details...");
       try {
         const [txRes, tipRes] = await Promise.all([
           fetch(`${API_BASE}/tx/${txid}`),
           fetch(`${API_BASE}/blocks/tip/height`)
         ]);
 
-        if (!txRes.ok) throw new Error("Transaction नहीं मिला। कृपया सही TXID चेक करें।");
+        if (!txRes.ok) throw new Error("Transaction not found. Please verify the TXID and try again.");
         const tx = await txRes.json();
         const tipHeight = tipRes.ok ? await tipRes.json() : null;
 
@@ -234,14 +233,14 @@
 
     // 2. FETCH ADDRESS DETAILS & TRANSACTIONS
     async function fetchAddress(address) {
-      showStatus("Address balance और transactions लोड हो रहे हैं...");
+      showStatus("Loading address balance and transaction history...");
       try {
         const [addrRes, txsRes] = await Promise.all([
           fetch(`${API_BASE}/address/${address}`),
           fetch(`${API_BASE}/address/${address}/txs`)
         ]);
 
-        if (!addrRes.ok) throw new Error("Invalid Bitcoin Address या डेटा नहीं मिला।");
+        if (!addrRes.ok) throw new Error("Invalid Bitcoin Address or data unavailable.");
         const info = await addrRes.json();
         const txs = txsRes.ok ? await txsRes.json() : [];
 
@@ -253,9 +252,8 @@
         const balance = funded - spent;
         const totalTxCount = chain.tx_count + mempool.tx_count;
 
-        // Render Recent Transactions for this Address
         const txsHtml = txs.length === 0
-          ? `<p class="text-sm text-gray-400">इस एड्रेस पर कोई ट्रांजैक्शन नहीं मिला।</p>`
+          ? `<p class="text-sm text-gray-400">No transactions found for this address.</p>`
           : txs.map(tx => {
               let received = 0;
               let sent = 0;
