@@ -5,6 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>BTC Pulse Explorer — Address & Transaction Lookup</title>
   <script src="https://cdn.tailwindcss.com"></script>
+  <!-- SheetJS for real .xlsx Excel file generation in browser -->
+  <script src="https://cdn.sheetjs.com/xlsx-latest/package/dist/xlsx.full.min.js"></script>
   <style>
     body { background-color: #0b0f19; color: #e2e8f0; font-family: 'Inter', system-ui, sans-serif; }
     .card { background: #111827; border: 1px solid #1f2937; }
@@ -23,7 +25,7 @@
           <p class="text-xs text-gray-400">Mainnet Address & Transaction Inspector</p>
         </div>
       </div>
-      <span id="networkBadge" class="text-xs px-2.5 py-1 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">● Mainnet Live</span>
+      <span id="networkBadge" class="text-xs px-2.5 py-1 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">● Mainnet Ready</span>
     </div>
   </header>
 
@@ -72,18 +74,20 @@
   </main>
 
   <footer class="border-t border-gray-800 py-5 text-center text-xs text-gray-500">
-    Auto-Failover Engine (Mempool.space + Blockstream.info) • Real-Time Bitcoin Data
+    Direct Esplora Node Indexer Engine (Blockstream + Mempool) • UTC Standardized & Excel Export Enabled
   </footer>
 
   <script>
+    // Blockstream first for instant response on Indian ISPs, Mempool as automatic backup
     const API_ENDPOINTS = [
-      { name: "Mempool.space", url: "https://mempool.space/api" },
-      { name: "Blockstream.info", url: "https://blockstream.info/api" }
+      { name: "Blockstream Node", url: "https://blockstream.info/api" },
+      { name: "Mempool Node", url: "https://mempool.space/api" }
     ];
 
-    // Fetch with 8s timeout and automatic fallback across providers
+    // Store latest fetched dataset for Excel export
+    let currentExportData = null;
+
     async function fetchWithFallback(path) {
-      let lastError = null;
       for (const provider of API_ENDPOINTS) {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 8000);
@@ -91,22 +95,17 @@
           const res = await fetch(`${provider.url}${path}`, { signal: controller.signal });
           clearTimeout(timer);
           if (!res.ok) {
-            if (res.status === 404 || res.status === 400) {
-              throw new Error("NOT_FOUND");
-            }
-            throw new Error(`${provider.name} returned HTTP ${res.status}`);
+            if (res.status === 404 || res.status === 400) throw new Error("NOT_FOUND");
+            throw new Error(`${provider.name} HTTP ${res.status}`);
           }
           document.getElementById("networkBadge").textContent = `● Connected (${provider.name})`;
           return await res.json();
         } catch (err) {
           clearTimeout(timer);
-          if (err.message === "NOT_FOUND") {
-            throw err;
-          }
-          lastError = err;
+          if (err.message === "NOT_FOUND") throw err;
         }
       }
-      throw new Error("Unable to reach Bitcoin APIs (network timeout or ISP block). Try toggling VPN/DNS.");
+      throw new Error("Unable to reach Bitcoin node indexers. Check your internet connection.");
     }
 
     function quickFill(val) {
@@ -135,20 +134,137 @@
       return (sats / 1e8).toFixed(8) + " BTC";
     }
 
+    function satsToBtcNum(sats) {
+      if (typeof sats !== "number") return 0;
+      return Number((sats / 1e8).toFixed(8));
+    }
+
     function shortHash(str) {
       if (!str || str.length < 18) return str;
       return str.slice(0, 10) + "..." + str.slice(-10);
     }
 
-    function formatTime(unix) {
-      if (!unix) return "Unconfirmed (Mempool)";
+    // Exact ISO-style UTC Timestamp: YYYY-MM-DD HH:MM:SS UTC
+    function formatUTC(unix) {
+      if (!unix) return "Unconfirmed (In Mempool)";
+      const d = new Date(unix * 1000);
+      return d.toISOString().replace("T", " ").replace(".000Z", " UTC");
+    }
+
+    function formatLocal(unix) {
+      if (!unix) return "Pending Block Inclusion";
       return new Date(unix * 1000).toLocaleString();
+    }
+
+    // Decode hex OP_RETURN payload to readable ASCII if possible
+    function decodeOpReturn(asm) {
+      if (!asm) return "";
+      const parts = asm.split(" ");
+      const hex = parts[parts.length - 1];
+      if (!hex || hex.length % 2 !== 0) return "";
+      let text = "";
+      for (let i = 0; i < hex.length; i += 2) {
+        const code = parseInt(hex.substr(i, 2), 16);
+        if (code >= 32 && code <= 126) text += String.fromCharCode(code);
+      }
+      return text.length > 2 ? `Decoded: "${text}"` : "";
+    }
+
+    // EXCEL EXPORT ENGINE (.xlsx)
+    function downloadExcel() {
+      if (!currentExportData) return;
+      const wb = XLSX.utils.book_new();
+
+      if (currentExportData.type === "tx") {
+        const { tx, confirmations, totalIn, totalOut, vbytes, feeRate } = currentExportData;
+
+        // Sheet 1: Transaction Overview
+        const overviewRows = [
+          { Field: "Transaction Hash (TXID)", Value: tx.txid },
+          { Field: "Status", Value: tx.status?.confirmed ? `Confirmed (${confirmations} confirmations)` : "Unconfirmed (Mempool)" },
+          { Field: "Timestamp (UTC)", Value: formatUTC(tx.status?.block_time) },
+          { Field: "Timestamp (Local)", Value: formatLocal(tx.status?.block_time) },
+          { Field: "Block Height", Value: tx.status?.block_height || "Pending" },
+          { Field: "Block Hash", Value: tx.status?.block_hash || "Pending" },
+          { Field: "Total Input (BTC)", Value: satsToBtcNum(totalIn) },
+          { Field: "Total Output (BTC)", Value: satsToBtcNum(totalOut) },
+          { Field: "Network Fee (sats)", Value: tx.fee || 0 },
+          { Field: "Fee Rate (sat/vB)", Value: Number(feeRate) },
+          { Field: "Virtual Size (vBytes)", Value: vbytes },
+          { Field: "Weight (WU)", Value: tx.weight || 0 },
+          { Field: "Version", Value: tx.version },
+          { Field: "Locktime", Value: tx.locktime }
+        ];
+        XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(overviewRows), "Transaction_Overview");
+
+        // Sheet 2: Inputs (Senders)
+        const inputRows = tx.vin.map((inp, idx) => ({
+          Index: idx + 1,
+          Sender_Address: inp.is_coinbase ? "COINBASE_REWARD" : (inp.prevout?.scriptpubkey_address || "Unknown"),
+          Amount_BTC: inp.is_coinbase ? 0 : satsToBtcNum(inp.prevout?.value || 0),
+          Amount_Sats: inp.is_coinbase ? 0 : (inp.prevout?.value || 0),
+          Previous_TXID: inp.txid || "N/A",
+          Previous_Vout: inp.vout ?? "N/A"
+        }));
+        XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(inputRows), "Inputs_Sender");
+
+        // Sheet 3: Outputs (Receivers)
+        const outputRows = tx.vout.map((outp, idx) => ({
+          Index: idx + 1,
+          Receiver_Address: outp.scriptpubkey_address || "OP_RETURN / Non-standard",
+          Script_Type: outp.scriptpubkey_type || "unknown",
+          Amount_BTC: satsToBtcNum(outp.value || 0),
+          Amount_Sats: outp.value || 0
+        }));
+        XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(outputRows), "Outputs_Receiver");
+
+        XLSX.writeFile(wb, `BTC_TX_${tx.txid.slice(0, 12)}.xlsx`);
+
+      } else if (currentExportData.type === "address") {
+        const { address, balance, funded, spent, totalTxCount, txs } = currentExportData;
+
+        // Sheet 1: Address Summary
+        const summaryRows = [
+          { Metric: "Bitcoin Address", Value: address },
+          { Metric: "Report Generated (UTC)", Value: new Date().toISOString().replace("T", " ").replace(/\.\d+Z$/, " UTC") },
+          { Metric: "Final Balance (BTC)", Value: satsToBtcNum(balance) },
+          { Metric: "Total Received (BTC)", Value: satsToBtcNum(funded) },
+          { Metric: "Total Sent (BTC)", Value: satsToBtcNum(spent) },
+          { Metric: "Total Transaction Count", Value: totalTxCount }
+        ];
+        XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(summaryRows), "Address_Summary");
+
+        // Sheet 2: Transaction History
+        const txRows = txs.map(tx => {
+          let received = 0;
+          let sent = 0;
+          tx.vout.forEach(o => { if (o.scriptpubkey_address === address) received += o.value; });
+          tx.vin.forEach(i => { if (i.prevout?.scriptpubkey_address === address) sent += i.prevout.value; });
+          const net = received - sent;
+
+          return {
+            TXID: tx.txid,
+            Status: tx.status?.confirmed ? "Confirmed" : "Unconfirmed",
+            Timestamp_UTC: formatUTC(tx.status?.block_time),
+            Block_Height: tx.status?.block_height || "Pending",
+            Direction: net >= 0 ? "IN" : "OUT",
+            Net_Amount_BTC: satsToBtcNum(net),
+            Received_BTC: satsToBtcNum(received),
+            Sent_BTC: satsToBtcNum(sent),
+            Network_Fee_Sats: tx.fee || 0
+          };
+        });
+        XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(txRows), "Transactions");
+
+        XLSX.writeFile(wb, `BTC_Address_${address.slice(0, 12)}.xlsx`);
+      }
     }
 
     async function handleSearch() {
       const query = document.getElementById("searchInput").value.trim();
       const out = document.getElementById("outputContainer");
       out.innerHTML = "";
+      currentExportData = null;
 
       if (!query) {
         showStatus("Please enter a valid Bitcoin Address or Transaction Hash (TXID).", true);
@@ -156,7 +272,6 @@
       }
 
       const isTxid = /^[a-fA-F0-9]{64}$/.test(query);
-
       if (isTxid) {
         await fetchTransaction(query);
       } else {
@@ -166,7 +281,7 @@
 
     // 1. FETCH TRANSACTION DETAILS
     async function fetchTransaction(txid) {
-      showStatus("Loading transaction details...");
+      showStatus("Fetching transaction from Bitcoin node indexer...");
       try {
         const [tx, tipHeight] = await Promise.all([
           fetchWithFallback(`/tx/${txid}`),
@@ -176,8 +291,16 @@
         const confirmed = tx.status && tx.status.confirmed;
         const confirmations = confirmed && tipHeight ? (tipHeight - tx.status.block_height + 1) : 0;
 
+        let totalIn = 0;
+        tx.vin.forEach(i => { if (i.prevout?.value) totalIn += i.prevout.value; });
+
         let totalOut = 0;
         tx.vout.forEach(o => totalOut += (o.value || 0));
+
+        const vbytes = tx.weight ? Math.ceil(tx.weight / 4) : (tx.size || 0);
+        const feeRate = vbytes > 0 ? ((tx.fee || 0) / vbytes).toFixed(2) : "0.00";
+
+        currentExportData = { type: "tx", tx, confirmations, totalIn, totalOut, vbytes, feeRate };
 
         const inputsHtml = tx.vin.map(inp => {
           if (inp.is_coinbase) {
@@ -196,9 +319,10 @@
         const outputsHtml = tx.vout.map(outp => {
           const addr = outp.scriptpubkey_address || "OP_RETURN / Non-standard";
           const val = formatBTC(outp.value || 0);
+          const decodedNote = !outp.scriptpubkey_address ? decodeOpReturn(outp.scriptpubkey_asm) : "";
           const clickable = outp.scriptpubkey_address
             ? `<button onclick="quickFill('${addr}')" class="mono text-xs text-sky-400 hover:underline text-left break-all cursor-pointer">${addr}</button>`
-            : `<span class="mono text-xs text-gray-500">${addr}</span>`;
+            : `<div><span class="mono text-xs text-gray-400">${addr}</span>${decodedNote ? `<p class="text-[11px] text-amber-300/80 mt-0.5 mono">${decodedNote}</p>` : ""}</div>`;
           return `<div class="p-3 rounded-lg bg-[#0b0f19] border border-gray-800 flex flex-col sm:flex-row sm:items-center justify-between gap-1">
             ${clickable}
             <span class="mono text-xs text-emerald-400 shrink-0">${val}</span>
@@ -208,36 +332,55 @@
         hideStatus();
         document.getElementById("outputContainer").innerHTML = `
           <div class="card rounded-2xl p-6 shadow-lg">
-            <div class="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-gray-800">
-              <div>
+            <!-- Header + Excel Export Button -->
+            <div class="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-gray-800">
+              <div class="flex-1 min-w-0">
                 <span class="text-xs uppercase tracking-wider text-gray-400">Transaction Hash</span>
                 <p class="mono text-xs sm:text-sm text-white break-all mt-0.5">${tx.txid}</p>
               </div>
-              <span class="px-3 py-1 rounded-full text-xs font-medium ${confirmed ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/30' : 'bg-amber-500/10 text-amber-400 border border-amber-500/30'}">
-                ${confirmed ? `Confirmed (${confirmations} Confirmations)` : 'Unconfirmed'}
-              </span>
+              <div class="flex items-center gap-2 shrink-0">
+                <span class="px-3 py-1.5 rounded-full text-xs font-medium ${confirmed ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/30' : 'bg-amber-500/10 text-amber-400 border border-amber-500/30'}">
+                  ${confirmed ? `Confirmed (${confirmations})` : 'Unconfirmed'}
+                </span>
+                <button onclick="downloadExcel()" class="px-3.5 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-gray-950 font-semibold text-xs transition cursor-pointer flex items-center gap-1.5">
+                  ⬇ Download Excel (.xlsx)
+                </button>
+              </div>
             </div>
 
+            <!-- Primary Stats Grid -->
             <div class="grid grid-cols-2 sm:grid-cols-4 gap-4 my-5">
+              <div class="p-3 rounded-xl bg-[#0b0f19] border border-gray-800">
+                <p class="text-xs text-gray-400">Timestamp (UTC)</p>
+                <p class="mono text-xs font-semibold text-sky-400 mt-1">${formatUTC(tx.status?.block_time)}</p>
+                <p class="text-[11px] text-gray-500 mt-0.5">${formatLocal(tx.status?.block_time)}</p>
+              </div>
               <div class="p-3 rounded-xl bg-[#0b0f19] border border-gray-800">
                 <p class="text-xs text-gray-400">Total Output</p>
                 <p class="mono text-sm font-semibold text-white mt-1">${formatBTC(totalOut)}</p>
+                <p class="text-[11px] text-gray-500 mt-0.5">In: ${formatBTC(totalIn)}</p>
               </div>
               <div class="p-3 rounded-xl bg-[#0b0f19] border border-gray-800">
                 <p class="text-xs text-gray-400">Network Fee</p>
                 <p class="mono text-sm font-semibold text-amber-400 mt-1">${tx.fee || 0} sats</p>
+                <p class="text-[11px] text-gray-500 mt-0.5">${feeRate} sat/vB</p>
               </div>
               <div class="p-3 rounded-xl bg-[#0b0f19] border border-gray-800">
                 <p class="text-xs text-gray-400">Block Height</p>
                 <p class="mono text-sm font-semibold text-white mt-1">${confirmed ? '#' + tx.status.block_height : 'Pending'}</p>
-              </div>
-              <div class="p-3 rounded-xl bg-[#0b0f19] border border-gray-800">
-                <p class="text-xs text-gray-400">Timestamp</p>
-                <p class="text-xs font-medium text-gray-200 mt-1">${formatTime(tx.status?.block_time)}</p>
+                <p class="text-[11px] text-gray-500 mt-0.5">${vbytes} vB • ${tx.weight || 0} WU</p>
               </div>
             </div>
 
-            <div class="grid md:grid-cols-2 gap-6 mt-6">
+            <!-- Technical Metadata Strip -->
+            <div class="p-3 rounded-xl bg-[#0b0f19] border border-gray-800/80 flex flex-wrap gap-x-6 gap-y-1 text-xs text-gray-400 mb-6">
+              <span><strong class="text-gray-300">Version:</strong> ${tx.version}</span>
+              <span><strong class="text-gray-300">Locktime:</strong> ${tx.locktime}</span>
+              ${tx.status?.block_hash ? `<span class="break-all"><strong class="text-gray-300">Block Hash:</strong> <span class="mono">${shortHash(tx.status.block_hash)}</span></span>` : ''}
+            </div>
+
+            <!-- Inputs & Outputs -->
+            <div class="grid md:grid-cols-2 gap-6">
               <div>
                 <h3 class="text-sm font-semibold text-gray-300 mb-3">Inputs / Sender (${tx.vin.length})</h3>
                 <div class="space-y-2">${inputsHtml}</div>
@@ -260,7 +403,7 @@
 
     // 2. FETCH ADDRESS DETAILS & TRANSACTIONS
     async function fetchAddress(address) {
-      showStatus("Loading address balance and transaction history...");
+      showStatus("Fetching address balance & transaction history...");
       try {
         const [info, txs] = await Promise.all([
           fetchWithFallback(`/address/${address}`),
@@ -274,6 +417,8 @@
         const spent = chain.spent_txo_sum + mempool.spent_txo_sum;
         const balance = funded - spent;
         const totalTxCount = chain.tx_count + mempool.tx_count;
+
+        currentExportData = { type: "address", address: info.address, balance, funded, spent, totalTxCount, txs };
 
         const txsHtml = txs.length === 0
           ? `<p class="text-sm text-gray-400">No transactions found for this address.</p>`
@@ -296,8 +441,8 @@
                         ${shortHash(tx.txid)}
                       </button>
                     </div>
-                    <p class="text-xs text-gray-400 mt-1">
-                      ${tx.status?.confirmed ? `Block #${tx.status.block_height} • ${formatTime(tx.status.block_time)}` : 'Unconfirmed in Mempool'}
+                    <p class="text-xs text-sky-400/90 mono mt-1.5">
+                      ${tx.status?.confirmed ? `${formatUTC(tx.status.block_time)} • Block #${tx.status.block_height}` : 'Unconfirmed in Mempool'}
                     </p>
                   </div>
                   <div class="text-left sm:text-right">
@@ -313,9 +458,14 @@
         hideStatus();
         document.getElementById("outputContainer").innerHTML = `
           <div class="card rounded-2xl p-6 shadow-lg">
-            <div class="pb-4 border-b border-gray-800">
-              <span class="text-xs uppercase tracking-wider text-gray-400">Bitcoin Address</span>
-              <p class="mono text-xs sm:text-sm text-white break-all mt-0.5">${info.address}</p>
+            <div class="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-gray-800">
+              <div class="flex-1 min-w-0">
+                <span class="text-xs uppercase tracking-wider text-gray-400">Bitcoin Address</span>
+                <p class="mono text-xs sm:text-sm text-white break-all mt-0.5">${info.address}</p>
+              </div>
+              <button onclick="downloadExcel()" class="px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-gray-950 font-semibold text-xs transition cursor-pointer shrink-0">
+                ⬇ Download Excel (.xlsx)
+              </button>
             </div>
 
             <div class="grid grid-cols-2 sm:grid-cols-4 gap-4 my-5">
@@ -338,7 +488,7 @@
             </div>
 
             <div class="mt-6">
-              <h3 class="text-sm font-semibold text-gray-300 mb-3">Latest Transactions (Click TXID to inspect)</h3>
+              <h3 class="text-sm font-semibold text-gray-300 mb-3">Latest Transactions (UTC Timestamps • Click TXID to inspect)</h3>
               <div class="space-y-3">${txsHtml}</div>
             </div>
           </div>
