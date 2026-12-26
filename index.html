@@ -5,7 +5,6 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>BTC Pulse Explorer — Address & Transaction Lookup</title>
   <script src="https://cdn.tailwindcss.com"></script>
-  <!-- SheetJS for real .xlsx Excel file generation in browser -->
   <script src="https://cdn.sheetjs.com/xlsx-latest/package/dist/xlsx.full.min.js"></script>
   <style>
     body { background-color: #0b0f19; color: #e2e8f0; font-family: 'Inter', system-ui, sans-serif; }
@@ -17,7 +16,7 @@
 
   <!-- Navbar -->
   <header class="border-b border-gray-800 bg-[#0d1322] sticky top-0 z-10">
-    <div class="max-w-5xl mx-auto px-4 py-4 flex items-center justify-between">
+    <div class="max-w-5xl mx-auto px-4 py-4 flex items-center justify-between gap-2">
       <div class="flex items-center gap-2.5">
         <div class="w-9 h-9 rounded-lg bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400 font-bold text-lg">₿</div>
         <div>
@@ -25,7 +24,10 @@
           <p class="text-xs text-gray-400">Mainnet Address & Transaction Inspector</p>
         </div>
       </div>
-      <span id="networkBadge" class="text-xs px-2.5 py-1 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">● Mainnet Ready</span>
+      <div class="flex items-center gap-3">
+        <span id="utcClock" class="hidden sm:inline-block mono text-xs text-gray-400"></span>
+        <span id="networkBadge" class="text-xs px-2.5 py-1 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">● Mainnet Ready</span>
+      </div>
     </div>
   </header>
 
@@ -74,23 +76,34 @@
   </main>
 
   <footer class="border-t border-gray-800 py-5 text-center text-xs text-gray-500">
-    Direct Esplora Node Indexer Engine (Blockstream + Mempool) • UTC Standardized & Excel Export Enabled
+    Direct Esplora Node Indexer Engine (Blockstream + Mempool) • Full Pagination Excel Export & UTC Standardized
   </footer>
 
   <script>
-    // Blockstream first for instant response on Indian ISPs, Mempool as automatic backup
     const API_ENDPOINTS = [
       { name: "Blockstream Node", url: "https://blockstream.info/api" },
       { name: "Mempool Node", url: "https://mempool.space/api" }
     ];
 
-    // Store latest fetched dataset for Excel export
     let currentExportData = null;
+    let isExportingAll = false;
+
+    // Live UTC clock in header
+    function updateClock() {
+      const now = new Date().toISOString().replace("T", " ").replace(/\.\d+Z$/, " UTC");
+      document.getElementById("utcClock").textContent = now;
+    }
+    setInterval(updateClock, 1000);
+    updateClock();
+
+    function nowUTC() {
+      return new Date().toISOString().replace("T", " ").replace(/\.\d+Z$/, " UTC");
+    }
 
     async function fetchWithFallback(path) {
       for (const provider of API_ENDPOINTS) {
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 8000);
+        const timer = setTimeout(() => controller.abort(), 10000);
         try {
           const res = await fetch(`${provider.url}${path}`, { signal: controller.signal });
           clearTimeout(timer);
@@ -144,19 +157,17 @@
       return str.slice(0, 10) + "..." + str.slice(-10);
     }
 
-    // Exact ISO-style UTC Timestamp: YYYY-MM-DD HH:MM:SS UTC
     function formatUTC(unix) {
-      if (!unix) return "Unconfirmed (In Mempool)";
+      if (!unix) return null;
       const d = new Date(unix * 1000);
       return d.toISOString().replace("T", " ").replace(".000Z", " UTC");
     }
 
     function formatLocal(unix) {
-      if (!unix) return "Pending Block Inclusion";
+      if (!unix) return null;
       return new Date(unix * 1000).toLocaleString();
     }
 
-    // Decode hex OP_RETURN payload to readable ASCII if possible
     function decodeOpReturn(asm) {
       if (!asm) return "";
       const parts = asm.split(" ");
@@ -170,20 +181,57 @@
       return text.length > 2 ? `Decoded: "${text}"` : "";
     }
 
-    // EXCEL EXPORT ENGINE (.xlsx)
-    function downloadExcel() {
-      if (!currentExportData) return;
+    // Build Excel file from address dataset
+    function buildAddressWorkbook(address, balance, funded, spent, totalTxCount, txList) {
       const wb = XLSX.utils.book_new();
+      const summaryRows = [
+        { Metric: "Bitcoin Address", Value: address },
+        { Metric: "Report Generated (UTC)", Value: nowUTC() },
+        { Metric: "Transactions Exported", Value: txList.length },
+        { Metric: "Total On-Chain + Mempool TX Count", Value: totalTxCount },
+        { Metric: "Final Balance (BTC)", Value: satsToBtcNum(balance) },
+        { Metric: "Total Received (BTC)", Value: satsToBtcNum(funded) },
+        { Metric: "Total Sent (BTC)", Value: satsToBtcNum(spent) }
+      ];
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(summaryRows), "Address_Summary");
+
+      const txRows = txList.map((tx, index) => {
+        let received = 0;
+        let sent = 0;
+        tx.vout.forEach(o => { if (o.scriptpubkey_address === address) received += o.value; });
+        tx.vin.forEach(i => { if (i.prevout?.scriptpubkey_address === address) sent += i.prevout.value; });
+        const net = received - sent;
+
+        return {
+          Row_No: index + 1,
+          TXID: tx.txid,
+          Status: tx.status?.confirmed ? "Confirmed" : "Unconfirmed (Mempool)",
+          Block_Timestamp_UTC: formatUTC(tx.status?.block_time) || "Pending Block Confirmation",
+          Block_Height: tx.status?.block_height || "Pending",
+          Direction: net >= 0 ? "IN" : "OUT",
+          Net_Amount_BTC: satsToBtcNum(net),
+          Received_BTC: satsToBtcNum(received),
+          Sent_BTC: satsToBtcNum(sent),
+          Network_Fee_Sats: tx.fee || 0
+        };
+      });
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(txRows), "Transactions");
+      XLSX.writeFile(wb, `BTC_Address_${address.slice(0, 12)}_${txList.length}txs.xlsx`);
+    }
+
+    // Export currently loaded transactions immediately
+    function downloadLoadedExcel() {
+      if (!currentExportData) return;
 
       if (currentExportData.type === "tx") {
-        const { tx, confirmations, totalIn, totalOut, vbytes, feeRate } = currentExportData;
+        const wb = XLSX.utils.book_new();
+        const { tx, confirmations, totalIn, totalOut, vbytes, feeRate, queriedAtUTC } = currentExportData;
 
-        // Sheet 1: Transaction Overview
         const overviewRows = [
           { Field: "Transaction Hash (TXID)", Value: tx.txid },
           { Field: "Status", Value: tx.status?.confirmed ? `Confirmed (${confirmations} confirmations)` : "Unconfirmed (Mempool)" },
-          { Field: "Timestamp (UTC)", Value: formatUTC(tx.status?.block_time) },
-          { Field: "Timestamp (Local)", Value: formatLocal(tx.status?.block_time) },
+          { Field: "Block Timestamp (UTC)", Value: formatUTC(tx.status?.block_time) || "Pending Block Confirmation" },
+          { Field: "Inspected At (UTC)", Value: queriedAtUTC },
           { Field: "Block Height", Value: tx.status?.block_height || "Pending" },
           { Field: "Block Hash", Value: tx.status?.block_hash || "Pending" },
           { Field: "Total Input (BTC)", Value: satsToBtcNum(totalIn) },
@@ -197,7 +245,6 @@
         ];
         XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(overviewRows), "Transaction_Overview");
 
-        // Sheet 2: Inputs (Senders)
         const inputRows = tx.vin.map((inp, idx) => ({
           Index: idx + 1,
           Sender_Address: inp.is_coinbase ? "COINBASE_REWARD" : (inp.prevout?.scriptpubkey_address || "Unknown"),
@@ -208,7 +255,6 @@
         }));
         XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(inputRows), "Inputs_Sender");
 
-        // Sheet 3: Outputs (Receivers)
         const outputRows = tx.vout.map((outp, idx) => ({
           Index: idx + 1,
           Receiver_Address: outp.scriptpubkey_address || "OP_RETURN / Non-standard",
@@ -219,44 +265,88 @@
         XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(outputRows), "Outputs_Receiver");
 
         XLSX.writeFile(wb, `BTC_TX_${tx.txid.slice(0, 12)}.xlsx`);
-
       } else if (currentExportData.type === "address") {
         const { address, balance, funded, spent, totalTxCount, txs } = currentExportData;
+        buildAddressWorkbook(address, balance, funded, spent, totalTxCount, txs);
+      }
+    }
 
-        // Sheet 1: Address Summary
-        const summaryRows = [
-          { Metric: "Bitcoin Address", Value: address },
-          { Metric: "Report Generated (UTC)", Value: new Date().toISOString().replace("T", " ").replace(/\.\d+Z$/, " UTC") },
-          { Metric: "Final Balance (BTC)", Value: satsToBtcNum(balance) },
-          { Metric: "Total Received (BTC)", Value: satsToBtcNum(funded) },
-          { Metric: "Total Sent (BTC)", Value: satsToBtcNum(spent) },
-          { Metric: "Total Transaction Count", Value: totalTxCount }
-        ];
-        XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(summaryRows), "Address_Summary");
+    // Fetch ALL pages of address history and export complete Excel file
+    async function downloadAllAddressExcel() {
+      if (!currentExportData || currentExportData.type !== "address" || isExportingAll) return;
+      isExportingAll = true;
 
-        // Sheet 2: Transaction History
-        const txRows = txs.map(tx => {
-          let received = 0;
-          let sent = 0;
-          tx.vout.forEach(o => { if (o.scriptpubkey_address === address) received += o.value; });
-          tx.vin.forEach(i => { if (i.prevout?.scriptpubkey_address === address) sent += i.prevout.value; });
-          const net = received - sent;
+      const btn = document.getElementById("exportAllBtn");
+      const { address, balance, funded, spent, totalTxCount, txs } = currentExportData;
 
-          return {
-            TXID: tx.txid,
-            Status: tx.status?.confirmed ? "Confirmed" : "Unconfirmed",
-            Timestamp_UTC: formatUTC(tx.status?.block_time),
-            Block_Height: tx.status?.block_height || "Pending",
-            Direction: net >= 0 ? "IN" : "OUT",
-            Net_Amount_BTC: satsToBtcNum(net),
-            Received_BTC: satsToBtcNum(received),
-            Sent_BTC: satsToBtcNum(sent),
-            Network_Fee_Sats: tx.fee || 0
-          };
-        });
-        XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(txRows), "Transactions");
+      // Start with whatever is already loaded
+      const seen = new Set(txs.map(t => t.txid));
+      const allTxs = [...txs];
 
-        XLSX.writeFile(wb, `BTC_Address_${address.slice(0, 12)}.xlsx`);
+      // Find the last confirmed TXID to paginate backwards
+      let confirmedTxs = allTxs.filter(t => t.status?.confirmed);
+      let lastTxid = confirmedTxs.length > 0 ? confirmedTxs[confirmedTxs.length - 1].txid : null;
+
+      try {
+        while (lastTxid) {
+          if (btn) btn.textContent = `⏳ Fetching ${allTxs.length.toLocaleString()} / ${totalTxCount.toLocaleString()}...`;
+          showStatus(`Downloading full address history: <strong>${allTxs.length.toLocaleString()}</strong> of <strong>${totalTxCount.toLocaleString()}</strong> transactions fetched...`);
+
+          const batch = await fetchWithFallback(`/address/${address}/txs/chain/${lastTxid}`);
+          if (!Array.isArray(batch) || batch.length === 0) break;
+
+          let added = 0;
+          for (const tx of batch) {
+            if (!seen.has(tx.txid)) {
+              seen.add(tx.txid);
+              allTxs.push(tx);
+              added++;
+            }
+          }
+
+          if (added === 0 || batch.length < 25) break;
+          lastTxid = batch[batch.length - 1].txid;
+        }
+
+        // Update cached list so UI also has everything
+        currentExportData.txs = allTxs;
+        renderAddressTransactions();
+        hideStatus();
+        buildAddressWorkbook(address, balance, funded, spent, totalTxCount, allTxs);
+      } catch (err) {
+        showStatus(`Export stopped at ${allTxs.length.toLocaleString()} transactions (${err.message}). Downloading partial file...`, true);
+        buildAddressWorkbook(address, balance, funded, spent, totalTxCount, allTxs);
+      } finally {
+        isExportingAll = false;
+        if (btn) btn.textContent = `⬇ Export All (${totalTxCount.toLocaleString()} TXs)`;
+      }
+    }
+
+    // Load next 25 confirmed transactions into the UI list
+    async function loadMoreAddressTxs() {
+      if (!currentExportData || currentExportData.type !== "address") return;
+      const btn = document.getElementById("loadMoreBtn");
+      const { address, txs } = currentExportData;
+
+      const confirmedTxs = txs.filter(t => t.status?.confirmed);
+      if (confirmedTxs.length === 0) return;
+
+      const lastTxid = confirmedTxs[confirmedTxs.length - 1].txid;
+      if (btn) btn.textContent = "Loading older transactions...";
+
+      try {
+        const batch = await fetchWithFallback(`/address/${address}/txs/chain/${lastTxid}`);
+        const seen = new Set(txs.map(t => t.txid));
+        for (const tx of batch) {
+          if (!seen.has(tx.txid)) {
+            txs.push(tx);
+          }
+        }
+        renderAddressTransactions();
+      } catch (err) {
+        showStatus(err.message, true);
+      } finally {
+        if (btn) btn.textContent = "Load More (+25 Older Transactions)";
       }
     }
 
@@ -288,6 +378,7 @@
           fetchWithFallback(`/blocks/tip/height`).catch(() => null)
         ]);
 
+        const queriedAtUTC = nowUTC();
         const confirmed = tx.status && tx.status.confirmed;
         const confirmations = confirmed && tipHeight ? (tipHeight - tx.status.block_height + 1) : 0;
 
@@ -300,7 +391,10 @@
         const vbytes = tx.weight ? Math.ceil(tx.weight / 4) : (tx.size || 0);
         const feeRate = vbytes > 0 ? ((tx.fee || 0) / vbytes).toFixed(2) : "0.00";
 
-        currentExportData = { type: "tx", tx, confirmations, totalIn, totalOut, vbytes, feeRate };
+        currentExportData = { type: "tx", tx, confirmations, totalIn, totalOut, vbytes, feeRate, queriedAtUTC };
+
+        const blockTimeUTC = formatUTC(tx.status?.block_time);
+        const blockTimeLocal = formatLocal(tx.status?.block_time);
 
         const inputsHtml = tx.vin.map(inp => {
           if (inp.is_coinbase) {
@@ -332,7 +426,6 @@
         hideStatus();
         document.getElementById("outputContainer").innerHTML = `
           <div class="card rounded-2xl p-6 shadow-lg">
-            <!-- Header + Excel Export Button -->
             <div class="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-gray-800">
               <div class="flex-1 min-w-0">
                 <span class="text-xs uppercase tracking-wider text-gray-400">Transaction Hash</span>
@@ -342,18 +435,17 @@
                 <span class="px-3 py-1.5 rounded-full text-xs font-medium ${confirmed ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/30' : 'bg-amber-500/10 text-amber-400 border border-amber-500/30'}">
                   ${confirmed ? `Confirmed (${confirmations})` : 'Unconfirmed'}
                 </span>
-                <button onclick="downloadExcel()" class="px-3.5 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-gray-950 font-semibold text-xs transition cursor-pointer flex items-center gap-1.5">
+                <button onclick="downloadLoadedExcel()" class="px-3.5 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-gray-950 font-semibold text-xs transition cursor-pointer">
                   ⬇ Download Excel (.xlsx)
                 </button>
               </div>
             </div>
 
-            <!-- Primary Stats Grid -->
             <div class="grid grid-cols-2 sm:grid-cols-4 gap-4 my-5">
               <div class="p-3 rounded-xl bg-[#0b0f19] border border-gray-800">
-                <p class="text-xs text-gray-400">Timestamp (UTC)</p>
-                <p class="mono text-xs font-semibold text-sky-400 mt-1">${formatUTC(tx.status?.block_time)}</p>
-                <p class="text-[11px] text-gray-500 mt-0.5">${formatLocal(tx.status?.block_time)}</p>
+                <p class="text-xs text-gray-400">${confirmed ? 'Block Time (UTC)' : 'Mempool Status (UTC)'}</p>
+                <p class="mono text-xs font-semibold text-sky-400 mt-1">${confirmed ? blockTimeUTC : 'Unconfirmed in Mempool'}</p>
+                <p class="text-[11px] text-gray-400 mt-0.5">${confirmed ? blockTimeLocal : `Checked: ${queriedAtUTC}`}</p>
               </div>
               <div class="p-3 rounded-xl bg-[#0b0f19] border border-gray-800">
                 <p class="text-xs text-gray-400">Total Output</p>
@@ -372,14 +464,12 @@
               </div>
             </div>
 
-            <!-- Technical Metadata Strip -->
             <div class="p-3 rounded-xl bg-[#0b0f19] border border-gray-800/80 flex flex-wrap gap-x-6 gap-y-1 text-xs text-gray-400 mb-6">
               <span><strong class="text-gray-300">Version:</strong> ${tx.version}</span>
               <span><strong class="text-gray-300">Locktime:</strong> ${tx.locktime}</span>
               ${tx.status?.block_hash ? `<span class="break-all"><strong class="text-gray-300">Block Hash:</strong> <span class="mono">${shortHash(tx.status.block_hash)}</span></span>` : ''}
             </div>
 
-            <!-- Inputs & Outputs -->
             <div class="grid md:grid-cols-2 gap-6">
               <div>
                 <h3 class="text-sm font-semibold text-gray-300 mb-3">Inputs / Sender (${tx.vin.length})</h3>
@@ -401,6 +491,58 @@
       }
     }
 
+    // Render transaction rows for currently loaded address
+    function renderAddressTransactions() {
+      if (!currentExportData || currentExportData.type !== "address") return;
+      const { address, txs, totalTxCount } = currentExportData;
+      const listEl = document.getElementById("addressTxList");
+      const countLabel = document.getElementById("loadedTxCountLabel");
+      if (!listEl) return;
+
+      if (countLabel) {
+        countLabel.textContent = `Showing ${txs.length.toLocaleString()} of ${totalTxCount.toLocaleString()} transactions (UTC Timestamps • Click TXID to inspect)`;
+      }
+
+      if (txs.length === 0) {
+        listEl.innerHTML = `<p class="text-sm text-gray-400">No transactions found for this address.</p>`;
+        return;
+      }
+
+      listEl.innerHTML = txs.map(tx => {
+        let received = 0;
+        let sent = 0;
+        tx.vout.forEach(o => { if (o.scriptpubkey_address === address) received += o.value; });
+        tx.vin.forEach(i => { if (i.prevout?.scriptpubkey_address === address) sent += i.prevout.value; });
+        const net = received - sent;
+        const isPositive = net >= 0;
+        const utcStr = formatUTC(tx.status?.block_time);
+
+        return `
+          <div class="p-4 rounded-xl bg-[#0b0f19] border border-gray-800 hover:border-gray-700 transition flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <div class="flex items-center gap-2">
+                <span class="px-2 py-0.5 rounded text-xs font-medium ${isPositive ? 'bg-emerald-500/10 text-emerald-400' : 'bg-rose-500/10 text-rose-400'}">
+                  ${isPositive ? 'IN' : 'OUT'}
+                </span>
+                <button onclick="quickFill('${tx.txid}')" class="mono text-xs sm:text-sm text-amber-400 hover:underline cursor-pointer">
+                  ${shortHash(tx.txid)}
+                </button>
+              </div>
+              <p class="text-xs mono mt-1.5 ${utcStr ? 'text-sky-400' : 'text-amber-400/90'}">
+                ${utcStr ? `${utcStr} • Block #${tx.status.block_height}` : 'Unconfirmed in Mempool (Awaiting Block Timestamp)'}
+              </p>
+            </div>
+            <div class="text-left sm:text-right">
+              <p class="mono text-sm font-semibold ${isPositive ? 'text-emerald-400' : 'text-rose-400'}">
+                ${isPositive ? '+' : ''}${formatBTC(net)}
+              </p>
+              <p class="text-xs text-gray-500">Fee: ${tx.fee || 0} sats</p>
+            </div>
+          </div>
+        `;
+      }).join("");
+    }
+
     // 2. FETCH ADDRESS DETAILS & TRANSACTIONS
     async function fetchAddress(address) {
       showStatus("Fetching address balance & transaction history...");
@@ -420,41 +562,6 @@
 
         currentExportData = { type: "address", address: info.address, balance, funded, spent, totalTxCount, txs };
 
-        const txsHtml = txs.length === 0
-          ? `<p class="text-sm text-gray-400">No transactions found for this address.</p>`
-          : txs.map(tx => {
-              let received = 0;
-              let sent = 0;
-              tx.vout.forEach(o => { if (o.scriptpubkey_address === address) received += o.value; });
-              tx.vin.forEach(i => { if (i.prevout?.scriptpubkey_address === address) sent += i.prevout.value; });
-              const net = received - sent;
-              const isPositive = net >= 0;
-
-              return `
-                <div class="p-4 rounded-xl bg-[#0b0f19] border border-gray-800 hover:border-gray-700 transition flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div>
-                    <div class="flex items-center gap-2">
-                      <span class="px-2 py-0.5 rounded text-xs font-medium ${isPositive ? 'bg-emerald-500/10 text-emerald-400' : 'bg-rose-500/10 text-rose-400'}">
-                        ${isPositive ? 'IN' : 'OUT'}
-                      </span>
-                      <button onclick="quickFill('${tx.txid}')" class="mono text-xs sm:text-sm text-amber-400 hover:underline cursor-pointer">
-                        ${shortHash(tx.txid)}
-                      </button>
-                    </div>
-                    <p class="text-xs text-sky-400/90 mono mt-1.5">
-                      ${tx.status?.confirmed ? `${formatUTC(tx.status.block_time)} • Block #${tx.status.block_height}` : 'Unconfirmed in Mempool'}
-                    </p>
-                  </div>
-                  <div class="text-left sm:text-right">
-                    <p class="mono text-sm font-semibold ${isPositive ? 'text-emerald-400' : 'text-rose-400'}">
-                      ${isPositive ? '+' : ''}${formatBTC(net)}
-                    </p>
-                    <p class="text-xs text-gray-500">Fee: ${tx.fee || 0} sats</p>
-                  </div>
-                </div>
-              `;
-            }).join("");
-
         hideStatus();
         document.getElementById("outputContainer").innerHTML = `
           <div class="card rounded-2xl p-6 shadow-lg">
@@ -463,9 +570,14 @@
                 <span class="text-xs uppercase tracking-wider text-gray-400">Bitcoin Address</span>
                 <p class="mono text-xs sm:text-sm text-white break-all mt-0.5">${info.address}</p>
               </div>
-              <button onclick="downloadExcel()" class="px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-gray-950 font-semibold text-xs transition cursor-pointer shrink-0">
-                ⬇ Download Excel (.xlsx)
-              </button>
+              <div class="flex flex-wrap items-center gap-2 shrink-0">
+                <button onclick="downloadLoadedExcel()" class="px-3.5 py-2 rounded-xl bg-gray-800 hover:bg-gray-700 text-emerald-400 border border-emerald-500/30 font-semibold text-xs transition cursor-pointer">
+                  ⬇ Export Loaded (.xlsx)
+                </button>
+                <button id="exportAllBtn" onclick="downloadAllAddressExcel()" class="px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-gray-950 font-semibold text-xs transition cursor-pointer">
+                  ⬇ Export All (${totalTxCount.toLocaleString()} TXs)
+                </button>
+              </div>
             </div>
 
             <div class="grid grid-cols-2 sm:grid-cols-4 gap-4 my-5">
@@ -488,11 +600,20 @@
             </div>
 
             <div class="mt-6">
-              <h3 class="text-sm font-semibold text-gray-300 mb-3">Latest Transactions (UTC Timestamps • Click TXID to inspect)</h3>
-              <div class="space-y-3">${txsHtml}</div>
+              <h3 id="loadedTxCountLabel" class="text-sm font-semibold text-gray-300 mb-3"></h3>
+              <div id="addressTxList" class="space-y-3"></div>
+              ${totalTxCount > txs.length ? `
+                <div class="mt-5 text-center">
+                  <button id="loadMoreBtn" onclick="loadMoreAddressTxs()" class="px-5 py-2.5 rounded-xl bg-gray-800 hover:bg-gray-700 text-amber-400 border border-gray-700 text-xs font-semibold transition cursor-pointer">
+                    Load More (+25 Older Transactions)
+                  </button>
+                </div>
+              ` : ''}
             </div>
           </div>
         `;
+
+        renderAddressTransactions();
       } catch (err) {
         if (err.message === "NOT_FOUND") {
           showStatus("Invalid Bitcoin Address or not found on Mainnet.", true);
